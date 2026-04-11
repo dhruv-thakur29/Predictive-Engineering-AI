@@ -1,0 +1,35 @@
+# ─────────────────────────────────────────────────────────────────────
+# Predictive Engineering Intelligence — Complete Dependencies
+# ─────────────────────────────────────────────────────────────────────
+
+# Frontend & UI
+streamlit==1.40.1
+plotly==5.24.1
+pandas==2.2.1
+
+# Backend — Commit Analysis
+pydriller==4.3.0
+GitPython==3.1.43
+
+# Backend — Code Quality Analysis
+radon==6.2.1
+
+# Backend — API & Data
+requests==2.32.3
+PyGithub==2.1.1
+
+# AI & LLM
+crewai==0.32.0
+langchain==0.2.16
+langchain-google-genai==0.0.13
+litellm==1.44.5
+google-generativeai==0.4.1
+
+# Configuration
+python-dotenv==1.0.0
+
+# PDF Export
+fpdf2==2.7.0
+
+# Additional utilities
+colorama==0.4.6

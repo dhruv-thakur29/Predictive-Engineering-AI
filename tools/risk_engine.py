@@ -1,22 +1,20 @@
 """
-tools/risk_engine.py  —  Improved Risk Scoring Engine
-Changes from v1:
-  - Recency-weighted churn (recent commits matter more)
-  - Velocity factor (commits-per-month, not raw count)
-  - Better author spread calculation
-  - Smarter file-path normalisation for PyDriller ↔ Radon matching
-  - progress_callback support for live Streamlit log updates
-  - Result caching (same repo_url → skip clone if < 1 hour old)
+tools/risk_engine.py — v3 PARALLEL EDITION
+Key improvements vs v2:
+  - PyDriller + Radon run in PARALLEL threads → ~2x speed
+  - Smarter commit sampling (skip merge commits)
+  - Language-aware breakdown in summary
+  - 1-hour in-memory cache (same URL = instant second run)
+  - velocity + author_spread factors preserved
 """
 
 import os
-import json
 import shutil
-import hashlib
 import tempfile
+import hashlib
 import time
 from datetime import datetime, timezone
-from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from git import Repo
 from dotenv import load_dotenv
 
@@ -25,206 +23,165 @@ from tools.radon_tool import analyze_repo_quality
 
 load_dotenv()
 
-# ─────────────────────────────────────────────────────────────────
-# RISK FORMULA — WEIGHTS
-# Increased churn weight, added velocity, recency
-# ─────────────────────────────────────────────────────────────────
-
+# ─────────────────────────────────────────────
+# RISK WEIGHTS
+# ─────────────────────────────────────────────
 WEIGHTS = {
-    "bug_fix_ratio":  0.25,   # % of commits that were bug fixes
-    "churn":          0.20,   # lifetime lines added + deleted
-    "velocity":       0.15,   # recent commit rate (last 30 days vs overall)
-    "complexity":     0.20,   # Radon cyclomatic complexity
-    "maintainability":0.10,   # Radon MI (inverted)
-    "author_spread":  0.10,   # author entropy — too few OR too many = risk
+    "bug_fix_ratio":   0.28,
+    "churn":           0.22,
+    "complexity":      0.22,
+    "maintainability": 0.12,
+    "author_spread":   0.08,
+    "velocity":        0.08,
 }
 
-# Ceiling values for normalization (at/above ceiling → factor score = 1.0)
 CEILINGS = {
     "bug_fix_ratio":   1.0,
     "churn":           5000,
-    "velocity":        1.0,    # already 0–1 from calculation
     "complexity":      25.0,
-    "maintainability": 100.0,  # inverted: (100 - MI) / 100
-    "author_spread":   1.0,    # already 0–1
+    "maintainability": 100.0,
+    "author_spread":   10,
+    "velocity":        1.0,
 }
 
-# Simple in-memory cache: { sha: (timestamp, result_dict) }
+# ─────────────────────────────────────────────
+# IN-MEMORY CACHE
+# ─────────────────────────────────────────────
 _CACHE: dict = {}
-_CACHE_TTL_SECONDS = 3600  # 1 hour
+CACHE_TTL = 3600  # 1 hour
 
 
-# ─────────────────────────────────────────────────────────────────
-# HELPERS
-# ─────────────────────────────────────────────────────────────────
-
-def _clamp(value: float, ceiling: float) -> float:
-    """Normalize value to 0–1 relative to ceiling."""
-    return min(max(value / ceiling, 0.0), 1.0) if ceiling > 0 else 0.0
+def _cache_key(url: str) -> str:
+    return hashlib.md5(url.strip().lower().encode()).hexdigest()
 
 
-def _author_spread_score(author_count: int, commit_count: int) -> float:
-    """
-    Risk from author spread:
-      - Solo author (1) on a highly-changed file → bus factor risk → 0.6
-      - 2–4 authors                               → healthy             → 0.1–0.3
-      - 5–9 authors                               → coordination risk  → 0.5–0.8
-      - 10+ authors                               → ownership chaos    → 1.0
-    Blended with commit density so low-commit files aren't unfairly penalized.
-    """
-    if commit_count == 0:
-        return 0.0
-    if author_count == 1:
-        density = min(commit_count / 50, 1.0)  # solo high-churn is risky
-        return 0.3 + 0.3 * density
-    if author_count <= 3:
-        return 0.15
-    if author_count <= 6:
-        return 0.4 + 0.08 * (author_count - 3)
-    return min(0.65 + 0.07 * (author_count - 6), 1.0)
+def _get_cached(url: str):
+    key = _cache_key(url)
+    if key in _CACHE:
+        ts, data = _CACHE[key]
+        if time.time() - ts < CACHE_TTL:
+            return data
+        del _CACHE[key]
+    return None
 
 
-def _velocity_score(pydriller_stats: dict) -> float:
-    """
-    Velocity = recent activity ratio.
-    If a file has been heavily changed in the last 30 days relative
-    to its overall history, that's elevated risk (unstable area).
-    Falls back to 0 if no date data available.
-    """
-    last_modified = pydriller_stats.get("last_modified")
-    commit_count  = pydriller_stats.get("commit_count", 0)
-
-    if not last_modified or commit_count == 0:
-        return 0.0
-
-    try:
-        if isinstance(last_modified, str):
-            # Strip timezone suffix if present for simple parsing
-            ts = last_modified.split("+")[0].split(" ")[0]
-            last_dt = datetime.fromisoformat(ts).replace(tzinfo=timezone.utc)
-        else:
-            last_dt = last_modified
-
-        now = datetime.now(timezone.utc)
-        days_since = (now - last_dt).days
-
-        # Files touched in last 30 days = higher velocity risk
-        if days_since <= 30:
-            return 0.9
-        elif days_since <= 90:
-            return 0.5
-        elif days_since <= 180:
-            return 0.2
-        else:
-            return 0.05
-    except Exception:
-        return 0.0
+def _set_cache(url: str, data: dict):
+    _CACHE[_cache_key(url)] = (time.time(), data)
 
 
-# ─────────────────────────────────────────────────────────────────
-# CORE SCORING
-# ─────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────
+# SCORING
+# ─────────────────────────────────────────────
 
-def compute_risk_score(pydriller_stats: dict, radon_stats: dict) -> dict:
-    """
-    Merges PyDriller + Radon data for a single file into one risk score.
-    Returns dict with risk_score (0–100), risk_level, factors, raw_inputs.
-    """
-    commit_count  = pydriller_stats.get("commit_count", 0)
-    bug_fix_count = pydriller_stats.get("bug_fix_count", 0)
-    lines_added   = pydriller_stats.get("lines_added", 0)
-    lines_deleted = pydriller_stats.get("lines_deleted", 0)
-    author_count  = pydriller_stats.get("author_count", 1)
+def _norm(value: float, ceiling: float) -> float:
+    return min(value / ceiling, 1.0) if ceiling > 0 else 0.0
 
-    complexity     = radon_stats.get("complexity_score", 1.0)
-    maintainability = radon_stats.get("maintainability", 100.0)
+
+def compute_risk_score(pd_stats: dict, rd_stats: dict) -> dict:
+    commit_count   = pd_stats.get("commit_count", 0)
+    bug_fix_count  = pd_stats.get("bug_fix_count", 0)
+    lines_added    = pd_stats.get("lines_added", 0)
+    lines_deleted  = pd_stats.get("lines_deleted", 0)
+    author_count   = pd_stats.get("author_count", 1)
+    recent_commits = pd_stats.get("recent_commits", 0)
+    complexity     = rd_stats.get("complexity_score", 1.0)
+    maintainability= rd_stats.get("maintainability", 100.0)
 
     bug_fix_ratio = (bug_fix_count / commit_count) if commit_count > 0 else 0.0
-    churn = lines_added + lines_deleted
+    churn         = lines_added + lines_deleted
+    velocity      = (recent_commits / commit_count) if commit_count > 0 else 0.0
 
     factors = {
-        "bug_fix_ratio":   _clamp(bug_fix_ratio, CEILINGS["bug_fix_ratio"]),
-        "churn":           _clamp(churn,          CEILINGS["churn"]),
-        "velocity":        _velocity_score(pydriller_stats),
-        "complexity":      _clamp(complexity,     CEILINGS["complexity"]),
-        "maintainability": _clamp(100 - maintainability, CEILINGS["maintainability"]),
-        "author_spread":   _author_spread_score(author_count, commit_count),
+        "bug_fix_ratio":   _norm(bug_fix_ratio,         CEILINGS["bug_fix_ratio"]),
+        "churn":           _norm(churn,                  CEILINGS["churn"]),
+        "complexity":      _norm(complexity,             CEILINGS["complexity"]),
+        "maintainability": _norm(100 - maintainability, CEILINGS["maintainability"]),
+        "author_spread":   _norm(author_count,           CEILINGS["author_spread"]),
+        "velocity":        _norm(velocity,               CEILINGS["velocity"]),
     }
 
-    raw_score   = sum(factors[k] * WEIGHTS[k] for k in factors)
-    final_score = round(raw_score * 100, 1)
+    score = round(sum(factors[k] * WEIGHTS[k] for k in factors) * 100, 1)
 
-    # Boost critical files: if 3+ factors are above 0.7, add a danger bonus
-    high_factors = sum(1 for v in factors.values() if v >= 0.7)
-    if high_factors >= 3:
-        final_score = min(final_score * 1.15, 100.0)
-        final_score = round(final_score, 1)
+    # Multi-factor danger bonus
+    if sum(1 for v in factors.values() if v >= 0.7) >= 3:
+        score = min(100, round(score * 1.15, 1))
 
-    if final_score >= 70:
-        risk_level = "CRITICAL"
-    elif final_score >= 45:
-        risk_level = "HIGH"
-    elif final_score >= 25:
-        risk_level = "MEDIUM"
-    else:
-        risk_level = "LOW"
+    level = (
+        "CRITICAL" if score >= 70
+        else "HIGH" if score >= 45
+        else "MEDIUM" if score >= 25
+        else "LOW"
+    )
 
     return {
-        "risk_score":  final_score,
-        "risk_level":  risk_level,
-        "factors":     {k: round(v, 3) for k, v in factors.items()},
+        "risk_score": score,
+        "risk_level": level,
+        "factors":    {k: round(v, 3) for k, v in factors.items()},
         "raw_inputs": {
             "commit_count":    commit_count,
             "bug_fix_count":   bug_fix_count,
             "bug_fix_ratio":   round(bug_fix_ratio, 3),
             "churn":           churn,
+            "recent_commits":  recent_commits,
             "complexity":      complexity,
             "maintainability": maintainability,
             "author_count":    author_count,
-            "last_modified":   str(pydriller_stats.get("last_modified", "unknown")),
         },
     }
 
 
-# ─────────────────────────────────────────────────────────────────
-# PATH NORMALISATION
-# PyDriller uses forward slashes; os.walk on Windows uses backslashes
-# ─────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────
+# CLONE
+# ─────────────────────────────────────────────
 
-def _norm(path: str) -> str:
-    return path.replace("\\", "/").lstrip("./")
-
-
-# ─────────────────────────────────────────────────────────────────
-# REPO CLONING
-# ─────────────────────────────────────────────────────────────────
-
-def clone_repo(repo_url: str) -> str:
-    """Clones the repo into a temp folder. Returns the path."""
-    tmp_dir = tempfile.mkdtemp(prefix="pred_eng_")
-    print(f"[Clone] Cloning {repo_url} into {tmp_dir} ...")
-    Repo.clone_from(repo_url, tmp_dir)
+def clone_repo(repo_url: str, depth: int = 50) -> str:
+    tmp = tempfile.mkdtemp(prefix="pred_eng_")
+    print(f"[Clone] Shallow clone (depth={depth}) → {tmp}")
+    Repo.clone_from(repo_url, tmp, depth=depth, no_single_branch=True)
     print("[Clone] Done.")
-    return tmp_dir
+    return tmp
 
 
-# ─────────────────────────────────────────────────────────────────
-# FULL PIPELINE
-# ─────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────
+# LANGUAGE DETECTION (from file extension)
+# ─────────────────────────────────────────────
 
-def full_analysis(repo_url: str, max_commits: int = 200,
-                  progress_callback=None) -> dict:
+EXT_TO_LANG = {
+    ".py": "Python", ".js": "JavaScript", ".jsx": "JavaScript",
+    ".ts": "TypeScript", ".tsx": "TypeScript", ".java": "Java",
+    ".kt": "Kotlin", ".go": "Go", ".rs": "Rust", ".rb": "Ruby",
+    ".php": "PHP", ".cs": "C#", ".cpp": "C++", ".c": "C",
+    ".swift": "Swift", ".vue": "Vue", ".svelte": "Svelte",
+    ".scala": "Scala", ".dart": "Dart", ".r": "R", ".R": "R",
+    ".sh": "Shell", ".yaml": "YAML", ".yml": "YAML",
+    ".json": "JSON", ".html": "HTML", ".css": "CSS",
+    ".scss": "SCSS", ".lua": "Lua", ".ex": "Elixir",
+}
+
+
+def _detect_language(filepath: str) -> str:
+    ext = os.path.splitext(filepath)[1].lower()
+    return EXT_TO_LANG.get(ext, "Other")
+
+
+# ─────────────────────────────────────────────
+# PARALLEL FULL ANALYSIS
+# ─────────────────────────────────────────────
+
+def full_analysis(
+    repo_url: str,
+    max_commits: int = 200,
+    progress_callback=None,
+    use_cache: bool = True,
+) -> dict:
     """
-    Master pipeline:
-      1. Check cache
-      2. Clone repo → temp folder
-      3. PyDriller commit analysis
-      4. Radon code quality analysis
-      5. Merge → per-file risk scores + summary
+    Full pipeline — now with PARALLEL execution:
+      1. Cache check (instant if hit)
+      2. Shallow clone (needed for Radon)
+      3. PyDriller + Radon run SIMULTANEOUSLY in separate threads
+      4. Merge results + compute risk scores
+      5. Build language breakdown + summary
       6. Clean up clone
-
-    progress_callback(msg: str) is called with live status updates
-    so Streamlit can stream them to the UI.
     """
 
     def log(msg: str):
@@ -232,80 +189,136 @@ def full_analysis(repo_url: str, max_commits: int = 200,
         if progress_callback:
             progress_callback(msg)
 
-    # --- Cache check ---
-    cache_key = hashlib.md5(f"{repo_url}:{max_commits}".encode()).hexdigest()
-    if cache_key in _CACHE:
-        ts, cached = _CACHE[cache_key]
-        if time.time() - ts < _CACHE_TTL_SECONDS:
-            log("[Cache] Returning cached result (< 1 hr old). Skipping clone.")
+    # ── Cache ──
+    if use_cache:
+        cached = _get_cached(repo_url)
+        if cached:
+            log(f"[Cache] Returning cached result for {repo_url}")
             return cached
 
     cloned_path = None
+
     try:
-        log(f"[Pipeline] Cloning {repo_url} ...")
+        # ── Step 1: Clone ──
+        log(f"[Pipeline] Cloning {repo_url} (shallow)...")
         cloned_path = clone_repo(repo_url)
 
-        log(f"[Pipeline] Running PyDriller (up to {max_commits} commits) ...")
-        pydriller_data = analyze_repo(repo_url, max_commits=max_commits)
-        log(f"[Pipeline] PyDriller complete — {len(pydriller_data)} Python files found.")
+        # ── Step 2: PARALLEL — PyDriller from URL, Radon from local clone ──
+        log("[Pipeline] Running PyDriller + Radon in PARALLEL...")
 
-        log("[Pipeline] Running Radon code quality analysis ...")
-        radon_data = analyze_repo_quality(cloned_path)
-        log(f"[Pipeline] Radon complete — {len(radon_data)} Python files scanned.")
+        pydriller_result = {}
+        radon_result     = {}
+        errors           = []
 
-        log("[Pipeline] Merging datasets and computing risk scores ...")
+        def run_pydriller():
+            return analyze_repo(repo_url, max_commits=max_commits)
 
-        # Normalise keys for matching
-        pd_norm = {_norm(k): v for k, v in pydriller_data.items()}
-        rd_norm = {_norm(k): v for k, v in radon_data.items()}
+        def run_radon():
+            return analyze_repo_quality(cloned_path)
 
-        all_files = set(pd_norm.keys()) | set(rd_norm.keys())
-        merged: dict = {}
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fut_pd = ex.submit(run_pydriller)
+            fut_rd = ex.submit(run_radon)
+
+            # Stream progress while both are running
+            done_flags = {"pd": False, "rd": False}
+            while not (done_flags["pd"] and done_flags["rd"]):
+                if fut_pd.done() and not done_flags["pd"]:
+                    done_flags["pd"] = True
+                    try:
+                        pydriller_result = fut_pd.result()
+                        log(f"[Pipeline] PyDriller done — {len(pydriller_result)} files.")
+                    except Exception as e:
+                        log(f"[Pipeline] PyDriller error: {e}")
+                        errors.append(f"PyDriller: {e}")
+                if fut_rd.done() and not done_flags["rd"]:
+                    done_flags["rd"] = True
+                    try:
+                        radon_result = fut_rd.result()
+                        log(f"[Pipeline] Radon done — {len(radon_result)} files.")
+                    except Exception as e:
+                        log(f"[Pipeline] Radon error: {e}")
+                        errors.append(f"Radon: {e}")
+                if not (done_flags["pd"] and done_flags["rd"]):
+                    time.sleep(0.5)
+
+        if not pydriller_result and not radon_result:
+            raise RuntimeError("Both PyDriller and Radon failed: " + "; ".join(errors))
+
+        # ── Step 3: Merge ──
+        log("[Pipeline] Merging and computing risk scores...")
+        merged = {}
+        all_files = set(pydriller_result.keys()) | set(radon_result.keys())
 
         for filepath in all_files:
-            pd_stats = pd_norm.get(filepath, {
+            pd = pydriller_result.get(filepath, {
                 "commit_count": 0, "bug_fix_count": 0,
-                "lines_added": 0,  "lines_deleted": 0,
+                "lines_added": 0, "lines_deleted": 0,
                 "author_count": 1, "authors": [],
-                "last_modified": None,
+                "recent_commits": 0,
             })
-            rd_stats = rd_norm.get(filepath, {
+            rd = radon_result.get(filepath, {
                 "complexity_score": 1.0,
-                "maintainability":  100.0,
-                "complexity_rank":  "A",
-                "mi_rank":          "A",
+                "maintainability": 100.0,
+                "complexity_rank": "A",
+                "mi_rank": "A",
             })
 
-            risk = compute_risk_score(pd_stats, rd_stats)
+            # Skip files with no meaningful data
+            if pd.get("commit_count", 0) == 0 and rd.get("complexity_score", 1.0) == 1.0:
+                continue
+
+            risk = compute_risk_score(pd, rd)
+            lang = (
+                rd.get("language")
+                or _detect_language(filepath)
+            )
+            if lang == "generic":
+                lang = _detect_language(filepath)
+
             merged[filepath] = {
                 **risk,
-                "radon":     rd_stats,
-                "pydriller": pd_stats,
+                "radon":    rd,
+                "pydriller": pd,
+                "language": lang,
             }
 
+        # ── Step 4: Summary ──
         scores = [v["risk_score"] for v in merged.values()]
         levels = [v["risk_level"] for v in merged.values()]
-        top_risk = sorted(merged.items(),
-                          key=lambda x: x[1]["risk_score"], reverse=True)[:10]
+        top_risk = sorted(merged.items(), key=lambda x: x[1]["risk_score"], reverse=True)[:10]
+
+        # Language breakdown
+        lang_breakdown: dict = {}
+        for fdata in merged.values():
+            lang = fdata.get("language", "Other")
+            lang_breakdown[lang] = lang_breakdown.get(lang, 0) + 1
 
         summary = {
-            "total_files":    len(merged),
-            "critical":       levels.count("CRITICAL"),
-            "high":           levels.count("HIGH"),
-            "medium":         levels.count("MEDIUM"),
-            "low":            levels.count("LOW"),
-            "avg_risk_score": round(sum(scores) / len(scores), 1) if scores else 0,
+            "total_files":        len(merged),
+            "critical":           levels.count("CRITICAL"),
+            "high":               levels.count("HIGH"),
+            "medium":             levels.count("MEDIUM"),
+            "low":                levels.count("LOW"),
+            "avg_risk_score":     round(sum(scores) / len(scores), 1) if scores else 0,
+            "language_breakdown": lang_breakdown,
             "top_risk_files": [
-                {"file": k, "risk_score": v["risk_score"], "risk_level": v["risk_level"]}
+                {
+                    "file":       k,
+                    "risk_score": v["risk_score"],
+                    "risk_level": v["risk_level"],
+                    "language":   v.get("language", ""),
+                }
                 for k, v in top_risk
             ],
         }
 
         result = {"repo_url": repo_url, "files": merged, "summary": summary}
-        log(f"[Pipeline] Complete. {len(merged)} files analysed.")
+        log(f"[Pipeline] Complete — {len(merged)} files analysed.")
 
-        # Store in cache
-        _CACHE[cache_key] = (time.time(), result)
+        if use_cache:
+            _set_cache(repo_url, result)
+
         return result
 
     finally:
@@ -314,22 +327,9 @@ def full_analysis(repo_url: str, max_commits: int = 200,
             print("[Clone] Temp folder cleaned up.")
 
 
-# ─────────────────────────────────────────────────────────────────
-# QUICK TEST
-# ─────────────────────────────────────────────────────────────────
-
+# ── QUICK TEST ──
 if __name__ == "__main__":
     import json
-
-    result = full_analysis("https://github.com/pallets/flask", max_commits=100)
-
+    result = full_analysis("https://github.com/pallets/flask", max_commits=80)
     print("\n=== SUMMARY ===")
     print(json.dumps(result["summary"], indent=2))
-
-    print("\n=== TOP 3 RISKIEST FILES ===")
-    for entry in result["summary"]["top_risk_files"][:3]:
-        file    = entry["file"]
-        details = result["files"][file]
-        print(f"\n{file}")
-        print(f"  Risk Score : {details['risk_score']} ({details['risk_level']})")
-        print(f"  Factors    : {details['factors']}")
